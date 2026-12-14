@@ -1,0 +1,114 @@
+/*
+ * Copyright (C) 2026 The Android Open Source Project
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#pragma once
+
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <sys/types.h>
+
+#include <system/audio.h>
+
+namespace android {
+
+enum class VoiceChangerMode : int32_t {
+    ORIGINAL = 0,
+    GIRL = 1,
+    WOMAN = 2,
+    MAN = 3,
+    ROBOT = 4,
+    CARTOON = 5,
+};
+
+/**
+ * Lock-free global state for GameSpace voice changer parameters, updated from
+ * AudioFlinger::setParameters() and queried on RecordThread::threadLoop().
+ */
+class VoiceChangerManager {
+public:
+    static VoiceChangerManager& instance() noexcept;
+
+    void setMode(int32_t mode) noexcept;
+    int32_t getMode() const noexcept;
+
+    void setTargetUid(uid_t uid) noexcept;
+    uid_t getTargetUid() const noexcept;
+
+    void setPreview(bool active, uid_t uid) noexcept;
+
+    /**
+     * Returns true if capture buffers for the given client UID and audio source
+     * should be processed by the voice changer.
+     */
+    bool shouldProcess(uid_t clientUid, audio_source_t source) const noexcept;
+
+private:
+    VoiceChangerManager() = default;
+
+    std::atomic<int32_t> mMode{0};
+    std::atomic<uid_t> mTargetUid{0};
+    std::atomic<bool> mPreviewActive{false};
+    std::atomic<uid_t> mPreviewUid{0};
+};
+
+/**
+ * Real-time, allocation-free voice changer DSP processor owned by each RecordThread.
+ * Supports mono and stereo PCM_16_BIT and PCM_FLOAT streams.
+ */
+class VoiceChangerProcessor {
+public:
+    VoiceChangerProcessor() noexcept;
+
+    void reset() noexcept;
+
+    void process(void* buffer,
+                 size_t frames,
+                 audio_format_t format,
+                 uint32_t channelCount,
+                 uint32_t sampleRate,
+                 int32_t mode) noexcept;
+
+private:
+    static constexpr size_t kMaxChannels = 2;
+    static constexpr size_t kDelayBufferSize = 4096;
+    static constexpr size_t kDelayBufferMask = kDelayBufferSize - 1;
+
+    struct ChannelState {
+        std::array<float, kDelayBufferSize> delayLine{};
+        size_t writePos = 0;
+        float phase = 0.0f;
+        float lpState = 0.0f;
+        float hpInputPrev = 0.0f;
+        float hpOutputPrev = 0.0f;
+        float ringPhase = 0.0f;
+        float combState = 0.0f;
+
+        void clear() noexcept;
+    };
+
+    float processSample(ChannelState& ch,
+                        float input,
+                        VoiceChangerMode mode,
+                        uint32_t sampleRate) noexcept;
+
+    std::array<ChannelState, kMaxChannels> mChannels{};
+    int32_t mLastMode = 0;
+    uint32_t mLastSampleRate = 0;
+};
+
+}  // namespace android
