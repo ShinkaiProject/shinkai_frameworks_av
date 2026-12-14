@@ -21,6 +21,7 @@
 #include "Configuration.h"
 #include "IAfThread.h"
 #include "IAfTrack.h"
+#include "VoiceChanger.h"
 
 #include <android-base/macros.h>  // DISALLOW_COPY_AND_ASSIGN
 #include <android/os/IPowerManager.h>
@@ -2298,6 +2299,7 @@ private:
             int32_t                             mSharedAudioStartFrames = -1;
             audio_session_t                     mSharedAudioSessionId = AUDIO_SESSION_NONE;
             std::atomic_bool                    mIsHwSilenced = false;
+            VoiceChangerProcessor               mVoiceChanger;
 };
 
 class DirectRecordThread final : public RecordThread {

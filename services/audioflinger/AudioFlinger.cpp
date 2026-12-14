@@ -25,6 +25,7 @@
 
 #include "Configuration.h"
 #include "AudioFlinger.h"
+#include "VoiceChanger.h"
 
 #include <afutils/FallibleLockGuard.h>
 #include <afutils/NBAIO_Tee.h>
@@ -1816,6 +1817,34 @@ status_t AudioFlinger::setParameters(audio_io_handle_t ioHandle, const String8& 
 
     // AUDIO_IO_HANDLE_NONE means the parameters are global to the audio hardware interface
     if (ioHandle == AUDIO_IO_HANDLE_NONE) {
+        const uid_t callingUid = IPCThreadState::self()->getCallingUid();
+        if (isServiceUid(callingUid)) {
+            AudioParameter vcParam = AudioParameter(filteredKeyValuePairs);
+            bool vcHandled = false;
+            int vcValue = 0;
+            if (vcParam.getInt(String8("voice_changer_mode"), vcValue) == NO_ERROR) {
+                VoiceChangerManager::instance().setMode(vcValue);
+                vcParam.remove(String8("voice_changer_mode"));
+                vcHandled = true;
+            }
+            if (vcParam.getInt(String8("voice_changer_uid"), vcValue) == NO_ERROR) {
+                VoiceChangerManager::instance().setTargetUid(
+                        vcValue >= 0 ? static_cast<uid_t>(vcValue) : 0);
+                vcParam.remove(String8("voice_changer_uid"));
+                vcHandled = true;
+            }
+            if (vcParam.getInt(String8("voice_changer_preview"), vcValue) == NO_ERROR) {
+                VoiceChangerManager::instance().setPreview(vcValue != 0, callingUid);
+                vcParam.remove(String8("voice_changer_preview"));
+                vcHandled = true;
+            }
+            if (vcHandled) {
+                filteredKeyValuePairs = vcParam.toString();
+                if (filteredKeyValuePairs.empty()) {
+                    return NO_ERROR;
+                }
+            }
+        }
         audio_utils::lock_guard _l(mutex());
         // result will remain NO_INIT if no audio device is present
         status_t final_result = NO_INIT;
