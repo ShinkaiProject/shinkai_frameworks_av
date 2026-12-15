@@ -88,18 +88,54 @@ private:
     static constexpr size_t kDelayBufferSize = 4096;
     static constexpr size_t kDelayBufferMask = kDelayBufferSize - 1;
 
+    struct Biquad {
+        float b0 = 1.0f;
+        float b1 = 0.0f;
+        float b2 = 0.0f;
+        float a1 = 0.0f;
+        float a2 = 0.0f;
+        float z1 = 0.0f;
+        float z2 = 0.0f;
+
+        void reset() noexcept {
+            z1 = 0.0f;
+            z2 = 0.0f;
+        }
+
+        void setIdentity() noexcept {
+            b0 = 1.0f;
+            b1 = 0.0f;
+            b2 = 0.0f;
+            a1 = 0.0f;
+            a2 = 0.0f;
+        }
+
+        float process(float x) noexcept {
+            const float y = (b0 * x) + z1;
+            z1 = (b1 * x) - (a1 * y) + z2;
+            z2 = (b2 * x) - (a2 * y);
+            return y;
+        }
+    };
+
     struct ChannelState {
         std::array<float, kDelayBufferSize> delayLine{};
+        std::array<float, kDelayBufferSize> combLine{};
         size_t writePos = 0;
+        size_t combWritePos = 0;
         float phase = 0.0f;
         float lpState = 0.0f;
         float hpInputPrev = 0.0f;
         float hpOutputPrev = 0.0f;
         float ringPhase = 0.0f;
-        float combState = 0.0f;
+        Biquad eq1{};
+        Biquad eq2{};
+        Biquad eq3{};
 
         void clear() noexcept;
     };
+
+    void configureFilters(VoiceChangerMode mode, uint32_t sampleRate) noexcept;
 
     float processSample(ChannelState& ch,
                         float input,
@@ -109,6 +145,8 @@ private:
     std::array<ChannelState, kMaxChannels> mChannels{};
     int32_t mLastMode = 0;
     uint32_t mLastSampleRate = 0;
+    size_t mFadeInSamples = 0;
+    size_t mFadeInTotal = 0;
 };
 
 }  // namespace android
