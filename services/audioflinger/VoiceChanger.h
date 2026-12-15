@@ -87,6 +87,8 @@ private:
     static constexpr size_t kMaxChannels = 2;
     static constexpr size_t kDelayBufferSize = 4096;
     static constexpr size_t kDelayBufferMask = kDelayBufferSize - 1;
+    static constexpr size_t kPitchBufSize = 256;
+    static constexpr size_t kPitchHopSize = 128;
 
     struct Biquad {
         float b0 = 1.0f;
@@ -128,21 +130,35 @@ private:
         float hpInputPrev = 0.0f;
         float hpOutputPrev = 0.0f;
         float ringPhase = 0.0f;
+        Biquad preHp{};
         Biquad eq1{};
         Biquad eq2{};
         Biquad eq3{};
+        Biquad eq4{};
+        Biquad eq5{};
+        Biquad eq6{};
 
         void clear() noexcept;
     };
 
     void configureFilters(VoiceChangerMode mode, uint32_t sampleRate) noexcept;
+    void updatePitchTracker(float monoSample, VoiceChangerMode mode, uint32_t sampleRate) noexcept;
+    float targetPitchRatio(VoiceChangerMode mode) const noexcept;
 
     float processSample(ChannelState& ch,
                         float input,
                         VoiceChangerMode mode,
-                        uint32_t sampleRate) noexcept;
+                        uint32_t sampleRate,
+                        float pitchRatio) noexcept;
 
     std::array<ChannelState, kMaxChannels> mChannels{};
+    std::array<float, kPitchBufSize> mPitchBuf{};
+    size_t mPitchWritePos = 0;
+    size_t mPitchSamplesSinceUpdate = 0;
+    uint32_t mDecimCounter = 0;
+    float mDecimAccum = 0.0f;
+    float mSpeakerF0Hz = 135.0f;
+    float mSmoothedPitchRatio = 1.0f;
     int32_t mLastMode = 0;
     uint32_t mLastSampleRate = 0;
     size_t mFadeInSamples = 0;
