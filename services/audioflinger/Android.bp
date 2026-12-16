@@ -208,6 +208,7 @@ cc_library {
         "Threads.cpp",
         "Tracks.cpp",
         "VoiceChanger.cpp",
+        "VoiceChangerNeuralBridge.cpp",
     ],
 
     include_dirs: [

@@ -1,0 +1,71 @@
+// Optional Neural Voice Conversion plugin loaded dynamically via dlopen() by
+// AudioFlinger's VoiceChangerNeuralBridge.
+//
+// Add `libvoicechanger_neural` to PRODUCT_PACKAGES to ship:
+//   - /system_ext/lib64/libvoicechanger_neural.so
+//   - /system_ext/lib64/libonnxruntime.so (arm64-v8a, ORT 1.20.0)
+//   - /system_ext/etc/voicechanger/af_heart.conf
+//   - /system_ext/etc/voicechanger/jf_alpha.conf
+//
+// Ship the exported ONNX models (`af_heart.onnx`, `jf_alpha.onnx`) to
+// `/system_ext/etc/voicechanger/` or `/vendor/etc/voicechanger/`.
+
+cc_prebuilt_library_shared {
+    name: "libonnxruntime",
+    system_ext_specific: true,
+    compile_multilib: "64",
+    check_elf_files: false,
+    strip: {
+        none: true,
+    },
+    arch: {
+        arm64: {
+            srcs: ["prebuilt/arm64-v8a/libonnxruntime.so"],
+        },
+    },
+}
+
+prebuilt_etc {
+    name: "af_heart.conf",
+    src: "af_heart.conf",
+    sub_dir: "voicechanger",
+    system_ext_specific: true,
+}
+
+prebuilt_etc {
+    name: "jf_alpha.conf",
+    src: "jf_alpha.conf",
+    sub_dir: "voicechanger",
+    system_ext_specific: true,
+}
+
+cc_library_shared {
+    name: "libvoicechanger_neural",
+    system_ext_specific: true,
+    compile_multilib: "64",
+
+    srcs: [
+        "VoiceChangerNeuralOnnx.cpp",
+    ],
+
+    local_include_dirs: [
+        "include",
+    ],
+
+    shared_libs: [
+        "liblog",
+    ],
+
+    required: [
+        "libonnxruntime",
+        "af_heart.conf",
+        "jf_alpha.conf",
+    ],
+
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-fvisibility=hidden",
+    ],
+}

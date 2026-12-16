@@ -24,6 +24,8 @@
 
 #include <system/audio.h>
 
+#include "VoiceChangerNeuralBridge.h"
+
 namespace android {
 
 enum class VoiceChangerMode : int32_t {
@@ -51,6 +53,9 @@ public:
 
     void setPreview(bool active, uid_t uid) noexcept;
 
+    void setNeuralEnabled(bool enabled) noexcept;
+    bool isNeuralEnabled() const noexcept;
+
     /**
      * Returns true if capture buffers for the given client UID and audio source
      * should be processed by the voice changer.
@@ -64,6 +69,7 @@ private:
     std::atomic<uid_t> mTargetUid{0};
     std::atomic<bool> mPreviewActive{false};
     std::atomic<uid_t> mPreviewUid{0};
+    std::atomic<bool> mNeuralEnabled{false};
 };
 
 /**
@@ -151,6 +157,7 @@ private:
                         uint32_t sampleRate,
                         float pitchRatio) noexcept;
 
+    VoiceChangerNeuralBridge mNeuralBridge{};
     std::array<ChannelState, kMaxChannels> mChannels{};
     std::array<float, kPitchBufSize> mPitchBuf{};
     size_t mPitchWritePos = 0;
@@ -161,6 +168,7 @@ private:
     float mSmoothedPitchRatio = 1.0f;
     int32_t mLastMode = 0;
     uint32_t mLastSampleRate = 0;
+    bool mLastNeuralEnabled = false;
     size_t mFadeInSamples = 0;
     size_t mFadeInTotal = 0;
 };

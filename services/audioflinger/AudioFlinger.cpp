@@ -1838,6 +1838,11 @@ status_t AudioFlinger::setParameters(audio_io_handle_t ioHandle, const String8& 
                 vcParam.remove(String8("voice_changer_preview"));
                 vcHandled = true;
             }
+            if (vcParam.getInt(String8("voice_changer_neural"), vcValue) == NO_ERROR) {
+                VoiceChangerManager::instance().setNeuralEnabled(vcValue != 0);
+                vcParam.remove(String8("voice_changer_neural"));
+                vcHandled = true;
+            }
             if (vcHandled) {
                 filteredKeyValuePairs = vcParam.toString();
                 if (filteredKeyValuePairs.empty()) {

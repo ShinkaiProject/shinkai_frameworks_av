@@ -106,7 +106,7 @@ void makeHighShelf(BiquadT& bq, float sampleRate, float freqHz, float q, float g
 // - WOMAN (af_heart): median F0 ~208 Hz, F1 ~562 Hz, F2 ~2188 Hz, F3 ~3250 Hz, airy 6.5-10 kHz.
 // - GIRL  (jf_alpha): median F0 ~284 Hz, F1 ~531 Hz, F2 ~1812 Hz, F3 ~3406 Hz, clean <6.8 kHz.
 constexpr float kAfHeartTargetF0Hz = 208.0f;
-constexpr float kJfAlphaTargetF0Hz = 280.0f;
+constexpr float kJfAlphaTargetF0Hz = 286.0f;
 constexpr float kDefaultSpeakerF0Hz = 135.0f;
 
 }  // namespace
@@ -136,6 +136,14 @@ uid_t VoiceChangerManager::getTargetUid() const noexcept {
 void VoiceChangerManager::setPreview(bool active, uid_t uid) noexcept {
     mPreviewUid.store(active ? uid : 0, std::memory_order_relaxed);
     mPreviewActive.store(active, std::memory_order_release);
+}
+
+void VoiceChangerManager::setNeuralEnabled(bool enabled) noexcept {
+    mNeuralEnabled.store(enabled, std::memory_order_release);
+}
+
+bool VoiceChangerManager::isNeuralEnabled() const noexcept {
+    return mNeuralEnabled.load(std::memory_order_acquire);
 }
 
 bool VoiceChangerManager::shouldProcess(uid_t clientUid, audio_source_t source) const noexcept {
@@ -222,18 +230,18 @@ void VoiceChangerProcessor::configureFilters(VoiceChangerMode mode,
 
             case VoiceChangerMode::GIRL:
                 // Calibrated to jf_alpha reference profile (median F0 ~284 Hz):
-                // 1) Steep low cut (<225 Hz; jf_alpha is -23 dB below 160 Hz and -7 dB at 160-250 Hz).
+                // 1) Steep low cut (<210 Hz; jf_alpha is -23 dB below 160 Hz and -7 dB at 160-250 Hz).
                 // 2) Bright youthful F0/F1 vowel core (~460 Hz; jf_alpha peak energy 250-630 Hz).
-                // 3) Cut pitch-shifted male F1 "chipmunk/nasal" band (~1150 Hz).
+                // 3) Cut pitch-shifted male F1/nasal excess (~1350 Hz).
                 // 4) Youthful F2 articulation (~1820 Hz; jf_alpha median F2 = 1812 Hz).
                 // 5) Crisp youthful F3 clarity (~3400 Hz; jf_alpha median F3 = 3406 Hz).
-                // 6) Clean non-sibilant rolloff (>6.8 kHz; jf_alpha rolls off above 4-6.3 kHz).
-                makeHighPass(ch.eq1, sr, 225.0f, 0.80f);
-                makePeaking(ch.eq2, sr, 460.0f, 0.90f, 3.5f);
-                makePeaking(ch.eq3, sr, 1150.0f, 1.05f, -4.2f);
-                makePeaking(ch.eq4, sr, 1820.0f, 1.35f, 1.8f);
-                makePeaking(ch.eq5, sr, 3400.0f, 1.30f, 2.8f);
-                makeLowPass(ch.eq6, sr, 6800.0f, 0.707f);
+                // 6) Clean non-sibilant rolloff (>8.2 kHz) preserving jf_alpha's upper clarity.
+                makeHighPass(ch.eq1, sr, 210.0f, 0.78f);
+                makePeaking(ch.eq2, sr, 460.0f, 0.90f, 3.8f);
+                makePeaking(ch.eq3, sr, 1350.0f, 0.95f, -4.5f);
+                makePeaking(ch.eq4, sr, 1820.0f, 1.40f, 2.2f);
+                makePeaking(ch.eq5, sr, 3400.0f, 1.30f, 2.0f);
+                makeLowPass(ch.eq6, sr, 8200.0f, 0.707f);
                 break;
 
             case VoiceChangerMode::ROBOT:
@@ -359,10 +367,10 @@ float VoiceChangerProcessor::targetPitchRatio(VoiceChangerMode mode) const noexc
     switch (mode) {
         case VoiceChangerMode::WOMAN:
             // Adaptively map speaker baseline F0 to af_heart's ~208 Hz register.
-            return std::clamp(kAfHeartTargetF0Hz / mSpeakerF0Hz, 1.18f, 1.82f);
+            return std::clamp(kAfHeartTargetF0Hz / mSpeakerF0Hz, 1.02f, 1.82f);
         case VoiceChangerMode::GIRL:
-            // Adaptively map speaker baseline F0 to jf_alpha's ~280 Hz register.
-            return std::clamp(kJfAlphaTargetF0Hz / mSpeakerF0Hz, 1.38f, 2.12f);
+            // Adaptively map speaker baseline F0 to jf_alpha's ~284 Hz register.
+            return std::clamp(kJfAlphaTargetF0Hz / mSpeakerF0Hz, 1.15f, 2.18f);
         case VoiceChangerMode::MAN:
             return 0.75f;
         case VoiceChangerMode::ROBOT:
@@ -527,16 +535,96 @@ void VoiceChangerProcessor::process(void* buffer,
     }
 
     const auto preset = static_cast<VoiceChangerMode>(mode);
+    const bool neuralEnabled = VoiceChangerManager::instance().isNeuralEnabled();
 
-    if (mode != mLastMode || sampleRate != mLastSampleRate) {
+    if (mode != mLastMode || sampleRate != mLastSampleRate ||
+        neuralEnabled != mLastNeuralEnabled) {
         reset();
         mLastMode = mode;
         mLastSampleRate = sampleRate;
+        mLastNeuralEnabled = neuralEnabled;
         configureFilters(preset, sampleRate);
+        mNeuralBridge.configure(mode, sampleRate, neuralEnabled);
         mSmoothedPitchRatio = targetPitchRatio(preset);
         // 8 ms fade-in ramp to eliminate clicks when switching presets mid-stream.
         mFadeInTotal = std::max<size_t>(1, sampleRate / 125);
         mFadeInSamples = 0;
+    }
+
+    size_t dspStartFrame = 0;
+
+    // Optional real-time Neural Voice Conversion path for WOMAN (af_heart) and GIRL (jf_alpha).
+    // Uses stack-allocated chunks (zero heap allocation); seamlessly falls back to DSP below
+    // if the neural plugin/model is not installed or is still priming.
+    if (neuralEnabled &&
+        (preset == VoiceChangerMode::WOMAN || preset == VoiceChangerMode::GIRL)) {
+        constexpr size_t kChunkMax = 256;
+        std::array<float, kChunkMax> monoIn{};
+        std::array<float, kChunkMax> monoOut{};
+        bool allHandledByNeural = true;
+
+        size_t offset = 0;
+        while (offset < frames) {
+            const size_t n = std::min(kChunkMax, frames - offset);
+            if (format == AUDIO_FORMAT_PCM_16_BIT) {
+                const auto* samples = static_cast<const int16_t*>(buffer);
+                for (size_t i = 0; i < n; ++i) {
+                    monoIn[i] = static_cast<float>(samples[(offset + i) * channelCount]) *
+                                kInvInt16Scale;
+                }
+            } else if (format == AUDIO_FORMAT_PCM_FLOAT) {
+                const auto* samples = static_cast<const float*>(buffer);
+                for (size_t i = 0; i < n; ++i) {
+                    monoIn[i] = samples[(offset + i) * channelCount];
+                }
+            } else {
+                allHandledByNeural = false;
+                break;
+            }
+
+            if (!mNeuralBridge.processBlock(monoIn.data(), monoOut.data(), n)) {
+                allHandledByNeural = false;
+                break;
+            }
+
+            if (format == AUDIO_FORMAT_PCM_16_BIT) {
+                auto* samples = static_cast<int16_t*>(buffer);
+                for (size_t i = 0; i < n; ++i) {
+                    float fadeGain = 1.0f;
+                    if (mFadeInSamples < mFadeInTotal) {
+                        fadeGain = static_cast<float>(mFadeInSamples) /
+                                   static_cast<float>(mFadeInTotal);
+                        ++mFadeInSamples;
+                    }
+                    const float outSample = softClip(monoOut[i] * fadeGain);
+                    const int16_t s16 = static_cast<int16_t>(
+                            std::clamp(outSample * kInt16Scale, -32768.0f, 32767.0f));
+                    for (uint32_t c = 0; c < channelCount; ++c) {
+                        samples[((offset + i) * channelCount) + c] = s16;
+                    }
+                }
+            } else {
+                auto* samples = static_cast<float*>(buffer);
+                for (size_t i = 0; i < n; ++i) {
+                    float fadeGain = 1.0f;
+                    if (mFadeInSamples < mFadeInTotal) {
+                        fadeGain = static_cast<float>(mFadeInSamples) /
+                                   static_cast<float>(mFadeInTotal);
+                        ++mFadeInSamples;
+                    }
+                    const float outSample = softClip(monoOut[i] * fadeGain);
+                    for (uint32_t c = 0; c < channelCount; ++c) {
+                        samples[((offset + i) * channelCount) + c] = outSample;
+                    }
+                }
+            }
+            offset += n;
+        }
+
+        if (allHandledByNeural) {
+            return;
+        }
+        dspStartFrame = offset;
     }
 
     // Smooth pitch ratio over ~60 ms to avoid zipper noise when adaptive F0 updates.
@@ -544,7 +632,7 @@ void VoiceChangerProcessor::process(void* buffer,
 
     if (format == AUDIO_FORMAT_PCM_16_BIT) {
         auto* samples = static_cast<int16_t*>(buffer);
-        for (size_t i = 0; i < frames; ++i) {
+        for (size_t i = dspStartFrame; i < frames; ++i) {
             float fadeGain = 1.0f;
             if (mFadeInSamples < mFadeInTotal) {
                 fadeGain = static_cast<float>(mFadeInSamples) / static_cast<float>(mFadeInTotal);
@@ -567,7 +655,7 @@ void VoiceChangerProcessor::process(void* buffer,
         }
     } else if (format == AUDIO_FORMAT_PCM_FLOAT) {
         auto* samples = static_cast<float*>(buffer);
-        for (size_t i = 0; i < frames; ++i) {
+        for (size_t i = dspStartFrame; i < frames; ++i) {
             float fadeGain = 1.0f;
             if (mFadeInSamples < mFadeInTotal) {
                 fadeGain = static_cast<float>(mFadeInSamples) / static_cast<float>(mFadeInTotal);
