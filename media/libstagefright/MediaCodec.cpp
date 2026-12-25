@@ -7693,19 +7693,16 @@ status_t MediaCodec::connectToSurface(const sp<Surface> &surface, uint32_t *gene
                     new OnBufferReleasedListener(*generation, mBufferChannel);
             err = surfaceConnectWithListener(
                     surface, listener, "connectToSurface(reconnect-with-listener)");
-#ifdef RESTORE_SURFACE_GENERATION_AFTER_RECONNECT
             if (err == OK) {
                 // Disconnect clears Surface's local generation number. Restore it after
                 // reconnect so attached OMX buffers match the producer's generation.
                 err = surface->setGenerationNumber(*generation);
             }
-#endif
         }
 
         if (err != OK) {
             *generation = 0;
-            ALOGE("nativeWindowConnect/surfaceConnectWithListener returned an error: %s (%d)",
-                    strerror(-err), err);
+            ALOGE("connectToSurface failed: %s (%d)", strerror(-err), err);
         } else {
             if (!mAllowFrameDroppingBySurface) {
                 disableLegacyBufferDropPostQ(surface);
