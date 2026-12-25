@@ -2194,6 +2194,16 @@ status_t Parameters::updateRequest(CameraMetadata *request) const {
         res = request->update(ANDROID_CONTROL_AE_TARGET_FPS_RANGE,
                 fastInfo.bestStillCaptureFpsRange, 2);
         distortionMode = ANDROID_DISTORTION_CORRECTION_MODE_HIGH_QUALITY;
+    } else if (intent.data.u8[0] == ANDROID_CONTROL_CAPTURE_INTENT_PREVIEW &&
+            previewFpsRange[0] == previewFpsRange[1] &&
+            fastInfo.bestStillCaptureFpsRange[0] < previewFpsRange[0] &&
+            fastInfo.bestStillCaptureFpsRange[1] == previewFpsRange[1] &&
+            android::base::GetBoolProperty("ro.camera.relax_fixed_fps", false)) {
+        // Some vendor HALs (e.g. MediaTek AE PLine tables) cap ISO/exposure aggressively
+        // when Camera1 clients request a fixed preview FPS range like [30, 30].
+        res = request->update(ANDROID_CONTROL_AE_TARGET_FPS_RANGE,
+                fastInfo.bestStillCaptureFpsRange, 2);
+        distortionMode = ANDROID_DISTORTION_CORRECTION_MODE_FAST;
     } else {
         res = request->update(ANDROID_CONTROL_AE_TARGET_FPS_RANGE,
                 previewFpsRange, 2);
