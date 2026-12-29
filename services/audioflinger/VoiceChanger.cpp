@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace android {
 
@@ -28,12 +29,51 @@ constexpr float kInt16Scale = 32768.0f;
 constexpr float kInvInt16Scale = 1.0f / 32768.0f;
 constexpr int32_t kMinMode = static_cast<int32_t>(VoiceChangerMode::ORIGINAL);
 constexpr int32_t kMaxMode = static_cast<int32_t>(VoiceChangerMode::CARTOON);
+constexpr size_t kLutSize = 256;
 
-inline float softClip(float x) noexcept {
-    if (x > 1.0f || x < -1.0f) {
-        return std::tanh(x);
+struct TrigLut {
+    std::array<float, kLutSize + 1> hann{};
+    std::array<float, kLutSize + 1> sine{};
+
+    TrigLut() noexcept {
+        for (size_t i = 0; i <= kLutSize; ++i) {
+            const float angle = kTwoPi * (static_cast<float>(i) / static_cast<float>(kLutSize));
+            hann[i] = 0.5f * (1.0f - std::cos(angle));
+            sine[i] = std::sin(angle);
+        }
     }
-    return x;
+};
+
+inline const TrigLut& trigLut() noexcept {
+    static const TrigLut kLut;
+    return kLut;
+}
+
+inline float lookupHann(float phase01) noexcept {
+    const float pos = phase01 * static_cast<float>(kLutSize);
+    const size_t idx = static_cast<size_t>(pos) & (kLutSize - 1);
+    const float frac = pos - static_cast<float>(static_cast<size_t>(pos));
+    const auto& tbl = trigLut().hann;
+    return tbl[idx] + (tbl[idx + 1] - tbl[idx]) * frac;
+}
+
+inline float lookupSine(float phase01) noexcept {
+    const float pos = phase01 * static_cast<float>(kLutSize);
+    const size_t idx = static_cast<size_t>(pos) & (kLutSize - 1);
+    const float frac = pos - static_cast<float>(static_cast<size_t>(pos));
+    const auto& tbl = trigLut().sine;
+    return tbl[idx] + (tbl[idx + 1] - tbl[idx]) * frac;
+}
+
+// C1-smooth rational soft clipper: transparent for |x| <= 0.8, strictly bounded in (-1, 1).
+inline float softClip(float x) noexcept {
+    const float ax = std::abs(x);
+    if (ax <= 0.8f) {
+        return x;
+    }
+    const float excess = ax - 0.8f;
+    const float compressed = 0.8f + (0.2f * excess) / (0.2f + excess);
+    return (x >= 0.0f) ? compressed : -compressed;
 }
 
 inline bool isCallAudioSource(audio_source_t source) noexcept {
@@ -125,6 +165,31 @@ int32_t VoiceChangerManager::getMode() const noexcept {
     return mMode.load(std::memory_order_relaxed);
 }
 
+int32_t VoiceChangerManager::modeFromMiSoundName(const char* name) noexcept {
+    if (name == nullptr) {
+        return -1;
+    }
+    if (std::strcmp(name, "original") == 0) {
+        return static_cast<int32_t>(VoiceChangerMode::ORIGINAL);
+    }
+    if (std::strcmp(name, "loli") == 0) {
+        return static_cast<int32_t>(VoiceChangerMode::GIRL);
+    }
+    if (std::strcmp(name, "lady") == 0) {
+        return static_cast<int32_t>(VoiceChangerMode::WOMAN);
+    }
+    if (std::strcmp(name, "men") == 0) {
+        return static_cast<int32_t>(VoiceChangerMode::MAN);
+    }
+    if (std::strcmp(name, "robot") == 0) {
+        return static_cast<int32_t>(VoiceChangerMode::ROBOT);
+    }
+    if (std::strcmp(name, "cartoon") == 0) {
+        return static_cast<int32_t>(VoiceChangerMode::CARTOON);
+    }
+    return -1;
+}
+
 void VoiceChangerManager::setTargetUid(uid_t uid) noexcept {
     mTargetUid.store(uid, std::memory_order_relaxed);
 }
@@ -136,14 +201,6 @@ uid_t VoiceChangerManager::getTargetUid() const noexcept {
 void VoiceChangerManager::setPreview(bool active, uid_t uid) noexcept {
     mPreviewUid.store(active ? uid : 0, std::memory_order_relaxed);
     mPreviewActive.store(active, std::memory_order_release);
-}
-
-void VoiceChangerManager::setNeuralEnabled(bool enabled) noexcept {
-    mNeuralEnabled.store(enabled, std::memory_order_release);
-}
-
-bool VoiceChangerManager::isNeuralEnabled() const noexcept {
-    return mNeuralEnabled.load(std::memory_order_acquire);
 }
 
 bool VoiceChangerManager::shouldProcess(uid_t clientUid, audio_source_t source) const noexcept {
@@ -171,9 +228,6 @@ void VoiceChangerProcessor::ChannelState::clear() noexcept {
     writePos = 0;
     combWritePos = 0;
     phase = 0.0f;
-    lpState = 0.0f;
-    hpInputPrev = 0.0f;
-    hpOutputPrev = 0.0f;
     ringPhase = 0.0f;
     preHp.reset();
     eq1.reset();
@@ -271,21 +325,55 @@ void VoiceChangerProcessor::configureFilters(VoiceChangerMode mode,
     }
 }
 
+void VoiceChangerProcessor::updateCachedParams(VoiceChangerMode mode,
+                                               uint32_t sampleRate) noexcept {
+    const float sr = static_cast<float>(sampleRate);
+    float windowSec = 0.026f;
+    switch (mode) {
+        case VoiceChangerMode::GIRL:
+            windowSec = 0.023f;
+            break;
+        case VoiceChangerMode::WOMAN:
+            windowSec = 0.027f;
+            break;
+        case VoiceChangerMode::MAN:
+            windowSec = 0.030f;
+            break;
+        case VoiceChangerMode::ROBOT:
+            windowSec = 0.028f;
+            break;
+        case VoiceChangerMode::CARTOON:
+            windowSec = 0.022f;
+            break;
+        case VoiceChangerMode::ORIGINAL:
+        default:
+            break;
+    }
+
+    float windowLen = std::clamp(sr * windowSec, 256.0f, 1800.0f);
+    if ((mode == VoiceChangerMode::WOMAN || mode == VoiceChangerMode::GIRL) &&
+        mSpeakerF0Hz >= 80.0f) {
+        const float periodSamples = sr / mSpeakerF0Hz;
+        const float desiredHalf = 0.5f * windowLen;
+        const float numPeriods = std::max(1.0f, std::round(desiredHalf / periodSamples));
+        windowLen = std::clamp(2.0f * numPeriods * periodSamples, 256.0f, 2048.0f);
+    }
+
+    mWindowLen = windowLen;
+    mInvWindowLen = 1.0f / windowLen;
+    mTargetPitchRatio = targetPitchRatio(mode);
+}
+
 void VoiceChangerProcessor::updatePitchTracker(float monoSample,
                                                VoiceChangerMode mode,
                                                uint32_t sampleRate) noexcept {
-    if (mode != VoiceChangerMode::WOMAN && mode != VoiceChangerMode::GIRL) {
-        return;
-    }
-
     // Decimate to ~8 kHz for low-CPU YIN pitch tracking (~16 ms hop).
-    const uint32_t decim = std::max<uint32_t>(1, sampleRate / 8000);
     mDecimAccum += monoSample;
     ++mDecimCounter;
-    if (mDecimCounter < decim) {
+    if (mDecimCounter < mDecim) {
         return;
     }
-    const float decimSample = mDecimAccum / static_cast<float>(decim);
+    const float decimSample = mDecimAccum * mInvDecim;
     mDecimAccum = 0.0f;
     mDecimCounter = 0;
 
@@ -297,8 +385,6 @@ void VoiceChangerProcessor::updatePitchTracker(float monoSample,
     }
     mPitchSamplesSinceUpdate = 0;
 
-    const float effSr = static_cast<float>(sampleRate) / static_cast<float>(decim);
-
     // Linearize the 256-sample ring buffer on the stack (no heap allocation).
     std::array<float, kPitchBufSize> frame{};
     float energy = 0.0f;
@@ -307,15 +393,14 @@ void VoiceChangerProcessor::updatePitchTracker(float monoSample,
         frame[i] = s;
         energy += s * s;
     }
-    const float rms = std::sqrt(energy / static_cast<float>(kPitchBufSize));
-    if (rms < 0.025f) {
-        return;  // Ignore silence / background noise.
+    // rms < 0.025 <=> energy < 0.025^2 * 256 = 0.16f (avoids std::sqrt on silence).
+    if (energy < (0.025f * 0.025f * static_cast<float>(kPitchBufSize))) {
+        return;
     }
 
     // Search speaker F0 in [85 Hz, 300 Hz] using YIN cumulative mean normalized difference.
-    const size_t minTau = std::clamp<size_t>(static_cast<size_t>(effSr / 300.0f), 8, 96);
-    const size_t maxTau = std::clamp<size_t>(
-            static_cast<size_t>(effSr / 85.0f), minTau + 1, kPitchBufSize / 2 - 1);
+    const size_t minTau = mMinTau;
+    const size_t maxTau = mMaxTau;
     const size_t corrLen = kPitchBufSize - maxTau;
 
     float runningSum = 0.0f;
@@ -323,7 +408,6 @@ void VoiceChangerProcessor::updatePitchTracker(float monoSample,
     float bestCmnd = 1.0f;
     float prevCmnd = 1.0f;
     float prevPrevCmnd = 1.0f;
-    bool foundDip = false;
 
     for (size_t tau = 1; tau <= maxTau; ++tau) {
         float diffSum = 0.0f;
@@ -341,11 +425,10 @@ void VoiceChangerProcessor::updatePitchTracker(float monoSample,
                 bestTau = tau;
             }
             // First local minimum below 0.16 threshold avoids octave errors.
-            if (!foundDip && tau > minTau + 1 && prevCmnd < 0.16f &&
+            if (tau > minTau + 1 && prevCmnd < 0.16f &&
                 prevCmnd <= prevPrevCmnd && prevCmnd <= cmnd) {
                 bestTau = tau - 1;
                 bestCmnd = prevCmnd;
-                foundDip = true;
                 break;
             }
         }
@@ -354,11 +437,12 @@ void VoiceChangerProcessor::updatePitchTracker(float monoSample,
     }
 
     if (bestTau >= minTau && bestCmnd < 0.20f) {
-        const float detectedF0 = effSr / static_cast<float>(bestTau);
+        const float detectedF0 = mEffSr / static_cast<float>(bestTau);
         if (detectedF0 >= 85.0f && detectedF0 <= 300.0f) {
             // Slow EMA locks onto speaker's average register while preserving natural intonation.
             constexpr float kSpeakerF0Alpha = 0.06f;
             mSpeakerF0Hz += kSpeakerF0Alpha * (detectedF0 - mSpeakerF0Hz);
+            updateCachedParams(mode, sampleRate);
         }
     }
 }
@@ -383,51 +467,15 @@ float VoiceChangerProcessor::targetPitchRatio(VoiceChangerMode mode) const noexc
     }
 }
 
-float VoiceChangerProcessor::processSample(ChannelState& ch,
-                                           float input,
-                                           VoiceChangerMode mode,
-                                           uint32_t sampleRate,
-                                           float pitchRatio) noexcept {
+inline float VoiceChangerProcessor::processSample(ChannelState& ch,
+                                                  float input,
+                                                  VoiceChangerMode mode,
+                                                  float phaseStep) noexcept {
     const float cleanInput = ch.preHp.process(input);
     ch.delayLine[ch.writePos] = cleanInput;
 
-    float windowSec = 0.026f;
-    switch (mode) {
-        case VoiceChangerMode::GIRL:
-            windowSec = 0.023f;
-            break;
-        case VoiceChangerMode::WOMAN:
-            windowSec = 0.027f;
-            break;
-        case VoiceChangerMode::MAN:
-            windowSec = 0.030f;
-            break;
-        case VoiceChangerMode::ROBOT:
-            windowSec = 0.028f;
-            break;
-        case VoiceChangerMode::CARTOON:
-            windowSec = 0.022f;
-            break;
-        case VoiceChangerMode::ORIGINAL:
-        default:
-            break;
-    }
-
-    // Dual-head rotating delay line pitch shifter with C1-smooth Hann crossfade window
-    // and 4-point Catmull-Rom cubic Hermite interpolation for crisp, artifact-free highs.
-    // For WOMAN/GIRL, align half-window to an integer multiple of the tracked speaker pitch
-    // period (pitch-synchronous OLA) so heads A and B stay in-phase during crossfades,
-    // eliminating hollow comb cancellation and AM flutter at higher pitch ratios.
-    float windowLen = std::clamp(
-            static_cast<float>(sampleRate) * windowSec, 256.0f, 1800.0f);
-    if ((mode == VoiceChangerMode::WOMAN || mode == VoiceChangerMode::GIRL) &&
-        mSpeakerF0Hz >= 80.0f) {
-        const float periodSamples = static_cast<float>(sampleRate) / mSpeakerF0Hz;
-        const float desiredHalf = 0.5f * windowLen;
-        const float numPeriods = std::max(1.0f, std::round(desiredHalf / periodSamples));
-        windowLen = std::clamp(2.0f * numPeriods * periodSamples, 256.0f, 2048.0f);
-    }
-    const float phaseStep = (1.0f - pitchRatio) / windowLen;
+    // Dual-head rotating delay line pitch shifter with LUT Hann crossfade window
+    // and branchless 4-point Catmull-Rom cubic Hermite interpolation.
     ch.phase += phaseStep;
     if (ch.phase >= 1.0f) {
         ch.phase -= 1.0f;
@@ -436,24 +484,19 @@ float VoiceChangerProcessor::processSample(ChannelState& ch,
     }
 
     const float phaseA = ch.phase;
-    float phaseB = phaseA + 0.5f;
-    if (phaseB >= 1.0f) {
-        phaseB -= 1.0f;
-    }
+    const float phaseB = (phaseA >= 0.5f) ? (phaseA - 0.5f) : (phaseA + 0.5f);
+    const float baseWrite = static_cast<float>(ch.writePos + kDelayBufferSize) - 2.0f;
 
     auto readCubic = [&](float delaySamples) noexcept -> float {
-        // Offset by +2 samples so idx2/idx3 never read ahead of writePos into stale ring history.
-        const float fRead = static_cast<float>(ch.writePos) - (delaySamples + 2.0f);
-        float wrapped = fRead;
-        while (wrapped < 0.0f) {
-            wrapped += static_cast<float>(kDelayBufferSize);
-        }
-        const float floored = std::floor(wrapped);
-        const size_t idx1 = static_cast<size_t>(floored) & kDelayBufferMask;
-        const size_t idx0 = (idx1 + kDelayBufferSize - 1) & kDelayBufferMask;
+        // delaySamples <= 2048 < kDelayBufferSize, so fRead is strictly positive (no while/floor).
+        const float fRead = baseWrite - delaySamples;
+        const size_t iRead = static_cast<size_t>(fRead);
+        const float t = fRead - static_cast<float>(iRead);
+
+        const size_t idx1 = iRead & kDelayBufferMask;
+        const size_t idx0 = (idx1 - 1) & kDelayBufferMask;
         const size_t idx2 = (idx1 + 1) & kDelayBufferMask;
         const size_t idx3 = (idx1 + 2) & kDelayBufferMask;
-        const float t = wrapped - floored;
 
         const float y0 = ch.delayLine[idx0];
         const float y1 = ch.delayLine[idx1];
@@ -467,39 +510,12 @@ float VoiceChangerProcessor::processSample(ChannelState& ch,
         return ((c3 * t + c2) * t + c1) * t + c0;
     };
 
-    const float sampleA = readCubic(phaseA * windowLen);
-    const float sampleB = readCubic(phaseB * windowLen);
-    const float weightA = 0.5f * (1.0f - std::cos(kTwoPi * phaseA));
-    const float weightB = 1.0f - weightA;
-    float output = (sampleA * weightA) + (sampleB * weightB);
+    const float sampleA = readCubic(phaseA * mWindowLen);
+    const float sampleB = readCubic(phaseB * mWindowLen);
+    const float weightA = lookupHann(phaseA);
+    float output = sampleB + (sampleA - sampleB) * weightA;
 
-    if (mode == VoiceChangerMode::ROBOT) {
-        // Deep cyborg/robot modulation on top of the lowered 0.82x pitch:
-        // 48 Hz + 96 Hz sub-harmonic carrier + 10.5 ms deep metallic comb resonator.
-        const float ringInc = 48.0f / static_cast<float>(sampleRate);
-        ch.ringPhase += ringInc;
-        if (ch.ringPhase >= 1.0f) {
-            ch.ringPhase -= 1.0f;
-        }
-        const float carrier = (0.72f * std::sin(kTwoPi * ch.ringPhase)) +
-                              (0.28f * std::sin(2.0f * kTwoPi * ch.ringPhase));
-
-        const size_t combDelay = std::clamp<size_t>(
-                static_cast<size_t>(sampleRate * 0.0105f), 48, kDelayBufferSize - 2);
-        const size_t readIdx = (ch.combWritePos + kDelayBufferSize - combDelay) & kDelayBufferMask;
-        const float delayed = ch.combLine[readIdx];
-
-        const float ringMod = (output * 0.22f) + (output * carrier * 1.05f);
-        const float combOut = ringMod + (delayed * 0.68f);
-        ch.combLine[ch.combWritePos] = std::clamp(ringMod + (delayed * 0.62f), -1.0f, 1.0f);
-        ch.combWritePos = (ch.combWritePos + 1) & kDelayBufferMask;
-
-        // Subtle quantization for synthetic texture, then deep body EQ.
-        constexpr float kQuantLevels = 28.0f;
-        const float quantized = std::round(combOut * kQuantLevels) / kQuantLevels;
-        output = (combOut * 0.72f) + (quantized * 0.28f);
-        output = ch.eq3.process(ch.eq2.process(ch.eq1.process(output))) * 0.92f;
-    } else if (mode == VoiceChangerMode::WOMAN) {
+    if (mode == VoiceChangerMode::WOMAN) {
         // af_heart 6-stage formant & silky air shaping.
         output = ch.eq6.process(ch.eq5.process(ch.eq4.process(
                 ch.eq3.process(ch.eq2.process(ch.eq1.process(output)))))) * 1.15f;
@@ -507,6 +523,33 @@ float VoiceChangerProcessor::processSample(ChannelState& ch,
         // jf_alpha 6-stage youthful formant & clarity shaping.
         output = ch.eq6.process(ch.eq5.process(ch.eq4.process(
                 ch.eq3.process(ch.eq2.process(ch.eq1.process(output)))))) * 1.16f;
+    } else if (mode == VoiceChangerMode::ROBOT) {
+        // Deep cyborg/robot modulation on top of the lowered 0.82x pitch:
+        // 48 Hz + 96 Hz sub-harmonic LUT carrier + 10.5 ms deep metallic comb resonator.
+        ch.ringPhase += mRingInc;
+        if (ch.ringPhase >= 1.0f) {
+            ch.ringPhase -= 1.0f;
+        }
+        float phase2 = ch.ringPhase * 2.0f;
+        if (phase2 >= 1.0f) {
+            phase2 -= 1.0f;
+        }
+        const float carrier = (0.72f * lookupSine(ch.ringPhase)) + (0.28f * lookupSine(phase2));
+
+        const size_t readIdx = (ch.combWritePos + kCombBufferSize - mCombDelay) & kCombBufferMask;
+        const float delayed = ch.combLine[readIdx];
+
+        const float ringMod = (output * 0.22f) + (output * carrier * 1.05f);
+        const float combOut = ringMod + (delayed * 0.68f);
+        ch.combLine[ch.combWritePos] = std::clamp(ringMod + (delayed * 0.62f), -1.0f, 1.0f);
+        ch.combWritePos = (ch.combWritePos + 1) & kCombBufferMask;
+
+        // Subtle quantization for synthetic texture, then deep body EQ.
+        constexpr float kQuantLevels = 28.0f;
+        constexpr float kInvQuantLevels = 1.0f / kQuantLevels;
+        const float quantized = std::round(combOut * kQuantLevels) * kInvQuantLevels;
+        output = (combOut * 0.72f) + (quantized * 0.28f);
+        output = ch.eq3.process(ch.eq2.process(ch.eq1.process(output))) * 0.92f;
     } else if (mode == VoiceChangerMode::MAN) {
         output = ch.eq2.process(ch.eq1.process(output)) * 1.10f;
     } else if (mode == VoiceChangerMode::CARTOON) {
@@ -535,141 +578,81 @@ void VoiceChangerProcessor::process(void* buffer,
     }
 
     const auto preset = static_cast<VoiceChangerMode>(mode);
-    const bool neuralEnabled = VoiceChangerManager::instance().isNeuralEnabled();
 
-    if (mode != mLastMode || sampleRate != mLastSampleRate ||
-        neuralEnabled != mLastNeuralEnabled) {
+    if (mode != mLastMode || sampleRate != mLastSampleRate) {
         reset();
         mLastMode = mode;
         mLastSampleRate = sampleRate;
-        mLastNeuralEnabled = neuralEnabled;
         configureFilters(preset, sampleRate);
-        mNeuralBridge.configure(mode, sampleRate, neuralEnabled);
-        mSmoothedPitchRatio = targetPitchRatio(preset);
+
+        const float sr = static_cast<float>(sampleRate);
+        mDecim = std::max<uint32_t>(1, sampleRate / 8000);
+        mInvDecim = 1.0f / static_cast<float>(mDecim);
+        mEffSr = sr * mInvDecim;
+        mMinTau = std::clamp<size_t>(static_cast<size_t>(mEffSr / 300.0f), 8, 96);
+        mMaxTau = std::clamp<size_t>(
+                static_cast<size_t>(mEffSr / 85.0f), mMinTau + 1, kPitchBufSize / 2 - 1);
+        mPitchSmoothCoeff = 1.0f / std::max(1.0f, sr * 0.06f);
+        mRingInc = 48.0f / sr;
+        mCombDelay = std::clamp<size_t>(
+                static_cast<size_t>(sr * 0.0105f), 48, kCombBufferSize - 2);
+
+        updateCachedParams(preset, sampleRate);
+        mSmoothedPitchRatio = mTargetPitchRatio;
+
         // 8 ms fade-in ramp to eliminate clicks when switching presets mid-stream.
         mFadeInTotal = std::max<size_t>(1, sampleRate / 125);
+        mInvFadeInTotal = 1.0f / static_cast<float>(mFadeInTotal);
         mFadeInSamples = 0;
     }
 
-    size_t dspStartFrame = 0;
-
-    // Optional real-time Neural Voice Conversion path for WOMAN (af_heart) and GIRL (jf_alpha).
-    // Uses stack-allocated chunks (zero heap allocation); seamlessly falls back to DSP below
-    // if the neural plugin/model is not installed or is still priming.
-    if (neuralEnabled &&
-        (preset == VoiceChangerMode::WOMAN || preset == VoiceChangerMode::GIRL)) {
-        constexpr size_t kChunkMax = 256;
-        std::array<float, kChunkMax> monoIn{};
-        std::array<float, kChunkMax> monoOut{};
-        bool allHandledByNeural = true;
-
-        size_t offset = 0;
-        while (offset < frames) {
-            const size_t n = std::min(kChunkMax, frames - offset);
-            if (format == AUDIO_FORMAT_PCM_16_BIT) {
-                const auto* samples = static_cast<const int16_t*>(buffer);
-                for (size_t i = 0; i < n; ++i) {
-                    monoIn[i] = static_cast<float>(samples[(offset + i) * channelCount]) *
-                                kInvInt16Scale;
-                }
-            } else if (format == AUDIO_FORMAT_PCM_FLOAT) {
-                const auto* samples = static_cast<const float*>(buffer);
-                for (size_t i = 0; i < n; ++i) {
-                    monoIn[i] = samples[(offset + i) * channelCount];
-                }
-            } else {
-                allHandledByNeural = false;
-                break;
-            }
-
-            if (!mNeuralBridge.processBlock(monoIn.data(), monoOut.data(), n)) {
-                allHandledByNeural = false;
-                break;
-            }
-
-            if (format == AUDIO_FORMAT_PCM_16_BIT) {
-                auto* samples = static_cast<int16_t*>(buffer);
-                for (size_t i = 0; i < n; ++i) {
-                    float fadeGain = 1.0f;
-                    if (mFadeInSamples < mFadeInTotal) {
-                        fadeGain = static_cast<float>(mFadeInSamples) /
-                                   static_cast<float>(mFadeInTotal);
-                        ++mFadeInSamples;
-                    }
-                    const float outSample = softClip(monoOut[i] * fadeGain);
-                    const int16_t s16 = static_cast<int16_t>(
-                            std::clamp(outSample * kInt16Scale, -32768.0f, 32767.0f));
-                    for (uint32_t c = 0; c < channelCount; ++c) {
-                        samples[((offset + i) * channelCount) + c] = s16;
-                    }
-                }
-            } else {
-                auto* samples = static_cast<float*>(buffer);
-                for (size_t i = 0; i < n; ++i) {
-                    float fadeGain = 1.0f;
-                    if (mFadeInSamples < mFadeInTotal) {
-                        fadeGain = static_cast<float>(mFadeInSamples) /
-                                   static_cast<float>(mFadeInTotal);
-                        ++mFadeInSamples;
-                    }
-                    const float outSample = softClip(monoOut[i] * fadeGain);
-                    for (uint32_t c = 0; c < channelCount; ++c) {
-                        samples[((offset + i) * channelCount) + c] = outSample;
-                    }
-                }
-            }
-            offset += n;
-        }
-
-        if (allHandledByNeural) {
-            return;
-        }
-        dspStartFrame = offset;
-    }
-
-    // Smooth pitch ratio over ~60 ms to avoid zipper noise when adaptive F0 updates.
-    const float pitchSmoothCoeff = 1.0f / std::max(1.0f, static_cast<float>(sampleRate) * 0.06f);
+    const bool adaptivePitch = (preset == VoiceChangerMode::WOMAN ||
+                                preset == VoiceChangerMode::GIRL);
 
     if (format == AUDIO_FORMAT_PCM_16_BIT) {
         auto* samples = static_cast<int16_t*>(buffer);
-        for (size_t i = dspStartFrame; i < frames; ++i) {
+        for (size_t i = 0; i < frames; ++i) {
             float fadeGain = 1.0f;
             if (mFadeInSamples < mFadeInTotal) {
-                fadeGain = static_cast<float>(mFadeInSamples) / static_cast<float>(mFadeInTotal);
+                fadeGain = static_cast<float>(mFadeInSamples) * mInvFadeInTotal;
                 ++mFadeInSamples;
             }
-            const float monoIn = static_cast<float>(samples[i * channelCount]) * kInvInt16Scale;
-            updatePitchTracker(monoIn, preset, sampleRate);
-            const float targetRatio = targetPitchRatio(preset);
-            mSmoothedPitchRatio += pitchSmoothCoeff * (targetRatio - mSmoothedPitchRatio);
+            if (adaptivePitch) {
+                const float monoIn = static_cast<float>(samples[i * channelCount]) * kInvInt16Scale;
+                updatePitchTracker(monoIn, preset, sampleRate);
+                mSmoothedPitchRatio +=
+                        mPitchSmoothCoeff * (mTargetPitchRatio - mSmoothedPitchRatio);
+            }
+            const float phaseStep = (1.0f - mSmoothedPitchRatio) * mInvWindowLen;
 
             for (uint32_t c = 0; c < channelCount; ++c) {
                 const size_t idx = (i * channelCount) + c;
                 const float inSample = static_cast<float>(samples[idx]) * kInvInt16Scale;
                 const float outSample =
-                        processSample(mChannels[c], inSample, preset, sampleRate,
-                                      mSmoothedPitchRatio) * fadeGain;
+                        processSample(mChannels[c], inSample, preset, phaseStep) * fadeGain;
                 const float scaled = std::clamp(outSample * kInt16Scale, -32768.0f, 32767.0f);
                 samples[idx] = static_cast<int16_t>(scaled);
             }
         }
     } else if (format == AUDIO_FORMAT_PCM_FLOAT) {
         auto* samples = static_cast<float*>(buffer);
-        for (size_t i = dspStartFrame; i < frames; ++i) {
+        for (size_t i = 0; i < frames; ++i) {
             float fadeGain = 1.0f;
             if (mFadeInSamples < mFadeInTotal) {
-                fadeGain = static_cast<float>(mFadeInSamples) / static_cast<float>(mFadeInTotal);
+                fadeGain = static_cast<float>(mFadeInSamples) * mInvFadeInTotal;
                 ++mFadeInSamples;
             }
-            updatePitchTracker(samples[i * channelCount], preset, sampleRate);
-            const float targetRatio = targetPitchRatio(preset);
-            mSmoothedPitchRatio += pitchSmoothCoeff * (targetRatio - mSmoothedPitchRatio);
+            if (adaptivePitch) {
+                updatePitchTracker(samples[i * channelCount], preset, sampleRate);
+                mSmoothedPitchRatio +=
+                        mPitchSmoothCoeff * (mTargetPitchRatio - mSmoothedPitchRatio);
+            }
+            const float phaseStep = (1.0f - mSmoothedPitchRatio) * mInvWindowLen;
 
             for (uint32_t c = 0; c < channelCount; ++c) {
                 const size_t idx = (i * channelCount) + c;
                 samples[idx] =
-                        processSample(mChannels[c], samples[idx], preset, sampleRate,
-                                      mSmoothedPitchRatio) * fadeGain;
+                        processSample(mChannels[c], samples[idx], preset, phaseStep) * fadeGain;
             }
         }
     }

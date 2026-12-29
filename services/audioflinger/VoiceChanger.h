@@ -24,8 +24,6 @@
 
 #include <system/audio.h>
 
-#include "VoiceChangerNeuralBridge.h"
-
 namespace android {
 
 enum class VoiceChangerMode : int32_t {
@@ -48,13 +46,17 @@ public:
     void setMode(int32_t mode) noexcept;
     int32_t getMode() const noexcept;
 
+    /**
+     * Maps MIUI Security / MiSound preset names ("original", "loli", "lady",
+     * "men", "robot", "cartoon") to VoiceChangerMode integer IDs.
+     * Returns -1 if the name is unrecognized.
+     */
+    static int32_t modeFromMiSoundName(const char* name) noexcept;
+
     void setTargetUid(uid_t uid) noexcept;
     uid_t getTargetUid() const noexcept;
 
     void setPreview(bool active, uid_t uid) noexcept;
-
-    void setNeuralEnabled(bool enabled) noexcept;
-    bool isNeuralEnabled() const noexcept;
 
     /**
      * Returns true if capture buffers for the given client UID and audio source
@@ -69,7 +71,6 @@ private:
     std::atomic<uid_t> mTargetUid{0};
     std::atomic<bool> mPreviewActive{false};
     std::atomic<uid_t> mPreviewUid{0};
-    std::atomic<bool> mNeuralEnabled{false};
 };
 
 /**
@@ -93,6 +94,8 @@ private:
     static constexpr size_t kMaxChannels = 2;
     static constexpr size_t kDelayBufferSize = 4096;
     static constexpr size_t kDelayBufferMask = kDelayBufferSize - 1;
+    static constexpr size_t kCombBufferSize = 1024;
+    static constexpr size_t kCombBufferMask = kCombBufferSize - 1;
     static constexpr size_t kPitchBufSize = 256;
     static constexpr size_t kPitchHopSize = 128;
 
@@ -118,7 +121,7 @@ private:
             a2 = 0.0f;
         }
 
-        float process(float x) noexcept {
+        inline float process(float x) noexcept {
             const float y = (b0 * x) + z1;
             z1 = (b1 * x) - (a1 * y) + z2;
             z2 = (b2 * x) - (a2 * y);
@@ -128,13 +131,10 @@ private:
 
     struct ChannelState {
         std::array<float, kDelayBufferSize> delayLine{};
-        std::array<float, kDelayBufferSize> combLine{};
+        std::array<float, kCombBufferSize> combLine{};
         size_t writePos = 0;
         size_t combWritePos = 0;
         float phase = 0.0f;
-        float lpState = 0.0f;
-        float hpInputPrev = 0.0f;
-        float hpOutputPrev = 0.0f;
         float ringPhase = 0.0f;
         Biquad preHp{};
         Biquad eq1{};
@@ -148,29 +148,39 @@ private:
     };
 
     void configureFilters(VoiceChangerMode mode, uint32_t sampleRate) noexcept;
+    void updateCachedParams(VoiceChangerMode mode, uint32_t sampleRate) noexcept;
     void updatePitchTracker(float monoSample, VoiceChangerMode mode, uint32_t sampleRate) noexcept;
     float targetPitchRatio(VoiceChangerMode mode) const noexcept;
 
-    float processSample(ChannelState& ch,
-                        float input,
-                        VoiceChangerMode mode,
-                        uint32_t sampleRate,
-                        float pitchRatio) noexcept;
+    inline float processSample(ChannelState& ch,
+                               float input,
+                               VoiceChangerMode mode,
+                               float phaseStep) noexcept;
 
-    VoiceChangerNeuralBridge mNeuralBridge{};
     std::array<ChannelState, kMaxChannels> mChannels{};
     std::array<float, kPitchBufSize> mPitchBuf{};
     size_t mPitchWritePos = 0;
     size_t mPitchSamplesSinceUpdate = 0;
+    uint32_t mDecim = 1;
+    float mInvDecim = 1.0f;
+    float mEffSr = 8000.0f;
+    size_t mMinTau = 26;
+    size_t mMaxTau = 94;
     uint32_t mDecimCounter = 0;
     float mDecimAccum = 0.0f;
     float mSpeakerF0Hz = 135.0f;
+    float mTargetPitchRatio = 1.0f;
     float mSmoothedPitchRatio = 1.0f;
+    float mPitchSmoothCoeff = 0.00035f;
+    float mWindowLen = 1200.0f;
+    float mInvWindowLen = 1.0f / 1200.0f;
+    float mRingInc = 48.0f / 48000.0f;
+    size_t mCombDelay = 504;
     int32_t mLastMode = 0;
     uint32_t mLastSampleRate = 0;
-    bool mLastNeuralEnabled = false;
     size_t mFadeInSamples = 0;
     size_t mFadeInTotal = 0;
+    float mInvFadeInTotal = 1.0f;
 };
 
 }  // namespace android
